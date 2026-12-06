@@ -2,7 +2,7 @@
 import argparse, pickle
 from typing import NamedTuple
 import numpy as np
-from tinygrad import Tensor, Device, Context, TinyJit
+from tinygrad import Tensor, Device, Context, TinyJit, dtypes
 from tinygrad.codegen.compile import lower_and_compile
 from examples.openpilot.helpers import allocate_inputs, benchmark, make_retargetable
 
@@ -51,42 +51,30 @@ def warp_perspective_tinygrad(src_flat, M_inv, dst_shape, src_shape, stride_pad,
   return sampled * in_bounds + Tensor(border_fill_val, dtype=sampled.dtype) * (1 - in_bounds)
 
 
-def frames_to_tensor(frames):
-  H = (frames.shape[0] * 2) // 3
-  W = frames.shape[1]
-  in_img1 = Tensor.cat(frames[0:H:2, 0::2],
-                       frames[1:H:2, 0::2],
-                       frames[0:H:2, 1::2],
-                       frames[1:H:2, 1::2],
-                       frames[H:H+H//4].reshape((H//2, W//2)),
-                       frames[H+H//4:H+H//2].reshape((H//2, W//2)), dim=0).reshape((6, H//2, W//2))
-  return in_img1
-
-
 def make_frame_prepare(nv12: NV12Frame, model_w, model_h):
-  cam_w, cam_h, stride, y_height, uv_height, _ = nv12
+  cam_w, cam_h, stride, y_height, _, _ = nv12
   uv_offset = stride * y_height
-  stride_pad = stride - cam_w
+  hw_h, hw_w = model_h // 2, model_w // 2
 
   def frame_prepare_tinygrad(input_frame, M_inv):
     M_inv = M_inv.to(Device.DEFAULT).realize()
-    # UV_SCALE @ M_inv @ UV_SCALE_INV simplifies to elementwise scaling
-    M_inv_uv = M_inv * Tensor([[1.0, 1.0, 0.5], [1.0, 1.0, 0.5], [2.0, 2.0, 1.0]], device=Device.DEFAULT)
-    # deinterleave NV12 UV plane (UVUV... -> separate U, V)
-    uv = input_frame[uv_offset:uv_offset + uv_height * stride].reshape(uv_height, stride)
-    with Context(SPLIT_REDUCEOP=0):
-      y = warp_perspective_tinygrad(input_frame[:cam_h*stride],
-                                    M_inv, (model_w, model_h),
-                                    (cam_h, cam_w), stride_pad).realize()
-      u = warp_perspective_tinygrad(uv[:cam_h//2, :cam_w:2].flatten(),
-                                    M_inv_uv, (model_w//2, model_h//2),
-                                    (cam_h//2, cam_w//2), 0).realize()
-      v = warp_perspective_tinygrad(uv[:cam_h//2, 1:cam_w:2].flatten(),
-                                    M_inv_uv, (model_w//2, model_h//2),
-                                    (cam_h//2, cam_w//2), 0).realize()
-    yuv = y.cat(u).cat(v).reshape((model_h * 3 // 2, model_w))
-    tensor = frames_to_tensor(yuv)
-    return tensor
+    c = Tensor.arange(6).reshape(6, 1, 1)
+    ry = Tensor.arange(hw_h).reshape(1, hw_h, 1)
+    rx = Tensor.arange(hw_w).reshape(1, 1, hw_w)
+    is_uv = c >= 4
+    # Y sub-planes c=0..3 map to (dx, dy) = (c//2, c%2); UV planes c=4..5 share (2*rx, 2*ry) scaled by 0.5
+    x = (rx * 2 + is_uv.where(0, c // 2)).cast(dtypes.float32)
+    y = (ry * 2 + is_uv.where(0, c % 2)).cast(dtypes.float32)
+
+    src_x = M_inv[0, 0] * x + M_inv[0, 1] * y + M_inv[0, 2]
+    src_y = M_inv[1, 0] * x + M_inv[1, 1] * y + M_inv[1, 2]
+    src_w = M_inv[2, 0] * x + M_inv[2, 1] * y + M_inv[2, 2]
+    scale = is_uv.where(0.5, 1.0).cast(dtypes.float32)
+    x_nn = ((src_x / src_w) * scale).round().clip(0.0, is_uv.where(cam_w // 2 - 1, cam_w - 1).cast(dtypes.float32)).cast(dtypes.int32)
+    y_nn = ((src_y / src_w) * scale).round().clip(0.0, is_uv.where(cam_h // 2 - 1, cam_h - 1).cast(dtypes.float32)).cast(dtypes.int32)
+
+    idx = is_uv.where(uv_offset + y_nn * stride + x_nn * 2 + (c - 4), y_nn * stride + x_nn)
+    return input_frame[idx.expand(6, hw_h, hw_w)]
   return frame_prepare_tinygrad
 
 
@@ -125,8 +113,13 @@ if __name__ == '__main__':
 
   @TinyJit(prune=True)
   def run(input_frame, M_inv):
-    if args.frames == 1: return warp(input_frame, M_inv)
-    return Tensor.stack(*(warp(input_frame[i], M_inv[i]) for i in range(args.frames)))
+    with Context(SPLIT_REDUCEOP=0):
+      if args.frames == 1: return warp(input_frame, M_inv).realize()
+      if args.layout == 'yuv420':
+        out = Tensor.empty(args.frames, 6, args.warp_to[1] // 2, args.warp_to[0] // 2, dtype=dtypes.uint8, device=Device.DEFAULT)
+        for i in range(args.frames): out[i].assign(warp(input_frame[i], M_inv[i]))
+        return out.realize()
+      return Tensor.stack(*(warp(input_frame[i], M_inv[i]) for i in range(args.frames))).realize()
 
   expected = benchmark(run, **(inputs:=make_inputs(42)))
   # capture jit
