@@ -1,6 +1,6 @@
 # Writes test/mockgpu/amd/gfx1200_verified.sigs: the rdna4 instruction signatures whose emulator results were bit-identical to a gfx1200
 # gpu in every probe that ran them.
-#   python test/amd/hw/verify_gfx1200.py unpack HW_ROOT    the committed gfx1200 results (test/mockgpu/amd/gfx1200_hw/*.tar.part*) -> HW_ROOT
+#   python test/amd/hw/verify_gfx1200.py unpack HW_ROOT    the gfx1200 results (HW_TARS, downloaded and sha256 checked) -> HW_ROOT
 #   python test/amd/hw/verify_gfx1200.py emu HW_ROOT EMU_ROOT    every probe on the emulator (DEV=MOCKUSB+AMD), same signatures as HW_ROOT
 #   python test/amd/hw/verify_gfx1200.py verify HW_ROOT EMU_ROOT
 # A root holds all/ mods/ sigs/ consts/ dpp/ (probe_all.py), mat/ (probe_matrix.py) and rounding.npz (probe_rounding.py). A signature is
@@ -8,8 +8,19 @@
 # its aliased forms.
 import sys, os, glob, json, tarfile, tempfile, subprocess, collections
 import numpy as np
+from tinygrad.helpers import fetch
 here = os.path.dirname(os.path.abspath(__file__))
-PARTS = os.path.join(here, "..", "..", "mockgpu", "amd", "gfx1200_hw")
+HW_URL = "https://huggingface.co/datasets/sunnypilot/tinygrad-artifacts/resolve/main/gfx1200_hw"
+HW_TARS = {
+  "all": "2db7d937555d28f01c7144bde53e2a198e1e77eca3038903369b050e26013b63",
+  "consts": "ebbdb8fb3d367dd43525fbca949156a8e3820a69c0c625555ace180b9edf7276",
+  "dpp": "eddedd693338b056cbd6659ca7ed093ffca6ba39b3c24f6fa2eacc8e99305437",
+  "mat": "9d56131b7bb24c509a6bba5a531872742422497a8d9aa6e11de22aac335c6f99",
+  "mods": "69e66965a0323831e8f4c916ba3299256e00b94cb94a1f2c44e876c4b8b8bd20",
+  "rounding": "aed2e151963aad3b8e0b09ed886038e08b2ccb7aa1243db302c42c832ace26d6",
+  "sigs": "b94902f1742049f12b13e2a26ab810b92d853ce6e48ac52f5b9d01e75956df67",
+  "trig": "dabc478dd78ba34b15b35023fa455b9b59cdb8d836cd5cc99a27f98de602a963",
+}
 PASSES = {"all": "run", "mods": "mods", "consts": "consts", "dpp": "dpp"}
 ROUNDING = {"rcp_f32": "v_rcp_f32_e32", "sqrt_f32": "v_sqrt_f32_e32", "exp_f32": "v_exp_f32_e32", "rsq_f32": "v_rsq_f32_e32",
             "log_f32": "v_log_f32_e32", "rcp_f16": "v_rcp_f16_e32", "exp_f16": "v_exp_f16_e32", "sqrt_f16": "v_sqrt_f16_e32",
@@ -22,12 +33,9 @@ def _same(a, b) -> bool: return a.shape == b.shape and np.array_equal(a, b)
 
 def unpack(out:str):
   os.makedirs(out, exist_ok=True)
-  for tar in sorted({p.rsplit(".part", 1)[0] for p in glob.glob(os.path.join(PARTS, "gfx1200_hw_*.tar.part*"))}):
-    with tempfile.TemporaryFile() as f:
-      for p in sorted(glob.glob(tar + ".part*")):
-        with open(p, "rb") as g: f.write(g.read())
-      f.seek(0)
-      with tarfile.open(fileobj=f) as t: t.extractall(out, filter="data")
+  for name, sha256 in HW_TARS.items():
+    with tarfile.open(fetch(f"{HW_URL}/gfx1200_hw_{name}.tar", f"gfx1200_hw_{name}.tar", subdir="gfx1200_hw", sha256=sha256)) as t:
+      t.extractall(out, filter="data")
 
 def emu(hw:str, out:str):
   env = {**os.environ, "DEV": "MOCKUSB+AMD", "CHECK_OOB": "0", "GMMU": "0"}
